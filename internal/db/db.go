@@ -56,6 +56,8 @@ func applySchema(db *sql.DB) error {
 func runMigrations(db *sql.DB) error {
 	migrations := []string{
 		`ALTER TABLE texts ADD COLUMN is_on_sale INTEGER NOT NULL DEFAULT 0`,
+		// is_hidden lets buyers hide specific purchases from their MyText view.
+		`ALTER TABLE purchases ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0,1))`,
 	}
 	for _, m := range migrations {
 		if _, err := db.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column name") {

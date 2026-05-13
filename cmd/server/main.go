@@ -84,6 +84,11 @@ func routes(h *handlers.Handler) *http.ServeMux {
 	mux.HandleFunc("GET /sell", h.SellPage)
 	mux.HandleFunc("POST /sell/{id}", h.SellText)
 
+	// MyText — personal content hub
+	mux.HandleFunc("GET /my-texts", h.MyTextsPage)
+	mux.HandleFunc("DELETE /my-texts/{id}", h.DeleteMyText)
+	mux.HandleFunc("POST /my-texts/hide/{id}", h.HideMyText)
+
 	// Static assets (Tailwind CSS, etc.)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir("web/static"))))
 

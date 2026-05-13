@@ -80,12 +80,18 @@ func parseTemplates(fsys fs.FS) (map[string]*template.Template, error) {
 		return nil, fmt.Errorf("parse sell: %w", err)
 	}
 
+	myTexts, err := template.Must(base.Clone()).ParseFS(fsys, "templates/my-texts.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse my-texts: %w", err)
+	}
+
 	return map[string]*template.Template{
 		"explore":  explore,
 		"login":    login,
 		"register": register,
 		"craft":    craft,
 		"sell":     sell,
+		"my-texts": myTexts,
 	}, nil
 }
 
@@ -818,6 +824,286 @@ func (h *Handler) SellText(w http.ResponseWriter, r *http.Request) {
 		html.EscapeString(createdAt),
 		html.EscapeString(part1),
 		price,
+	)
+}
+
+// --- MyText --------------------------------------------------------------
+
+// myTextAuthoredCard is a text authored by the current user, with Part2 unlocked.
+type myTextAuthoredCard struct {
+	ID        int64
+	Title     string
+	Part1     string
+	Part2     string
+	IsOnSale  bool
+	CreatedAt string
+}
+
+// myTextPurchasedCard is a text bought by the current user, with Part2 unlocked.
+// Security: Part2 is only included here because ownership (via purchases row) is verified.
+type myTextPurchasedCard struct {
+	ID         int64
+	Title      string
+	Part1      string
+	Part2      string
+	AuthorName string
+	CreatedAt  string
+}
+
+// myTextHiddenItem is the minimal representation of a hidden purchased text.
+type myTextHiddenItem struct {
+	ID    int64
+	Title string
+}
+
+// myTextData is the view model for the MyText page.
+type myTextData struct {
+	CurrentUsername string
+	Points          int64
+	ActivePage      string
+	Authored        []myTextAuthoredCard
+	Purchased       []myTextPurchasedCard
+	Hidden          []myTextHiddenItem
+}
+
+// MyTextsPage handles GET /my-texts.
+// Fetches and renders the user's authored texts, visible purchased texts, and hidden library.
+// Unauthenticated requests are redirected to /register.
+func (h *Handler) MyTextsPage(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Redirect(w, r, "/register", http.StatusSeeOther)
+		return
+	}
+
+	var username string
+	var points int64
+	if err := h.db.QueryRowContext(r.Context(),
+		`SELECT username, points FROM users WHERE id = ?`, userID,
+	).Scan(&username, &points); err != nil {
+		log.Printf("MyTextsPage: fetch user %d: %v", userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// --- Authored texts (part2 included — user owns these) ---
+	authoredRows, err := h.db.QueryContext(r.Context(), `
+		SELECT id, title, part1, part2, is_on_sale, created_at
+		FROM texts
+		WHERE author_id = ?
+		ORDER BY created_at DESC
+		LIMIT 100`, userID)
+	if err != nil {
+		log.Printf("MyTextsPage: query authored: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer authoredRows.Close()
+
+	var authored []myTextAuthoredCard
+	for authoredRows.Next() {
+		var c myTextAuthoredCard
+		var createdAtUnix int64
+		var isOnSale int
+		if err := authoredRows.Scan(&c.ID, &c.Title, &c.Part1, &c.Part2, &isOnSale, &createdAtUnix); err != nil {
+			log.Printf("MyTextsPage: scan authored: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		c.IsOnSale = isOnSale == 1
+		c.CreatedAt = time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
+		authored = append(authored, c)
+	}
+	if err := authoredRows.Err(); err != nil {
+		log.Printf("MyTextsPage: authored rows.Err: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// --- Purchased, visible texts (part2 included — user paid for these, is_hidden = 0) ---
+	purchasedRows, err := h.db.QueryContext(r.Context(), `
+		SELECT t.id, t.title, t.part1, t.part2, u.username, t.created_at
+		FROM purchases p
+		JOIN texts t ON t.id = p.text_id
+		JOIN users u ON u.id = t.author_id
+		WHERE p.buyer_id = ? AND p.is_hidden = 0
+		ORDER BY p.purchased_at DESC
+		LIMIT 100`, userID)
+	if err != nil {
+		log.Printf("MyTextsPage: query purchased: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer purchasedRows.Close()
+
+	var purchased []myTextPurchasedCard
+	for purchasedRows.Next() {
+		var c myTextPurchasedCard
+		var createdAtUnix int64
+		if err := purchasedRows.Scan(&c.ID, &c.Title, &c.Part1, &c.Part2, &c.AuthorName, &createdAtUnix); err != nil {
+			log.Printf("MyTextsPage: scan purchased: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		c.CreatedAt = time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
+		purchased = append(purchased, c)
+	}
+	if err := purchasedRows.Err(); err != nil {
+		log.Printf("MyTextsPage: purchased rows.Err: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// --- Hidden library (is_hidden = 1) — titles only, no content needed ---
+	hiddenRows, err := h.db.QueryContext(r.Context(), `
+		SELECT t.id, t.title
+		FROM purchases p
+		JOIN texts t ON t.id = p.text_id
+		WHERE p.buyer_id = ? AND p.is_hidden = 1
+		ORDER BY p.purchased_at DESC
+		LIMIT 100`, userID)
+	if err != nil {
+		log.Printf("MyTextsPage: query hidden: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer hiddenRows.Close()
+
+	var hidden []myTextHiddenItem
+	for hiddenRows.Next() {
+		var item myTextHiddenItem
+		if err := hiddenRows.Scan(&item.ID, &item.Title); err != nil {
+			log.Printf("MyTextsPage: scan hidden: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		hidden = append(hidden, item)
+	}
+	if err := hiddenRows.Err(); err != nil {
+		log.Printf("MyTextsPage: hidden rows.Err: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	h.render(w, "my-texts", myTextData{
+		CurrentUsername: username,
+		Points:          points,
+		ActivePage:      "my-texts",
+		Authored:        authored,
+		Purchased:       purchased,
+		Hidden:          hidden,
+	})
+}
+
+// DeleteMyText handles DELETE /my-texts/{id}.
+// Permanently removes an authored text after verifying ownership and that it is not on sale.
+// Security: ownership is enforced via WHERE author_id = userID; session ID is never taken from
+// the request body.
+func (h *Handler) DeleteMyText(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	textID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || textID <= 0 {
+		http.Error(w, "invalid text id", http.StatusBadRequest)
+		return
+	}
+
+	// Verify ownership and read is_on_sale in a single query — atomic and efficient.
+	var isOnSale int
+	err = h.db.QueryRowContext(r.Context(),
+		`SELECT is_on_sale FROM texts WHERE id = ? AND author_id = ?`, textID, userID,
+	).Scan(&isOnSale)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "text not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("DeleteMyText: query text %d for user %d: %v", textID, userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// Safety rule: refuse to delete a listed text to prevent dangling references.
+	if isOnSale == 1 {
+		http.Error(w,
+			"Cannot delete a text that is currently on sale. Please unlist it first.",
+			http.StatusBadRequest)
+		return
+	}
+
+	// ON DELETE CASCADE in schema ensures purchase rows are cleaned up automatically.
+	if _, err = h.db.ExecContext(r.Context(),
+		`DELETE FROM texts WHERE id = ? AND author_id = ?`, textID, userID,
+	); err != nil {
+		log.Printf("DeleteMyText: delete text %d for user %d: %v", textID, userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// 200 with empty body — HTMX outerHTML swap replaces the card with nothing (removes it).
+	w.WriteHeader(http.StatusOK)
+}
+
+// HideMyText handles POST /my-texts/hide/{id}.
+// Sets is_hidden = 1 on the purchase row so the text no longer appears in the user's
+// active purchases view. Returns OOB fragments to update the UI without a full reload.
+// Security: ownership verified via buyer_id = userID in WHERE clause.
+func (h *Handler) HideMyText(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	textID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || textID <= 0 {
+		http.Error(w, "invalid text id", http.StatusBadRequest)
+		return
+	}
+
+	// Fetch the title for the hidden-library OOB fragment.
+	var title string
+	err = h.db.QueryRowContext(r.Context(), `
+		SELECT t.title FROM texts t
+		JOIN purchases p ON p.text_id = t.id
+		WHERE t.id = ? AND p.buyer_id = ?`, textID, userID,
+	).Scan(&title)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "purchase not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		log.Printf("HideMyText: query text %d for user %d: %v", textID, userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	if _, err = h.db.ExecContext(r.Context(),
+		`UPDATE purchases SET is_hidden = 1 WHERE text_id = ? AND buyer_id = ?`, textID, userID,
+	); err != nil {
+		log.Printf("HideMyText: update purchase for text %d user %d: %v", textID, userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// Response contains only OOB fragments:
+	//   1. Remove the empty-library placeholder (safe no-op if already absent).
+	//   2. Append the title to the hidden-library list.
+	// The main swap target (.card) receives empty content → outerHTML swap removes it.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w,
+		`<span hx-swap-oob="delete:#hidden-library-empty"></span>`+
+			`<div hx-swap-oob="beforeend:#hidden-library">`+
+			`<li class="flex items-center gap-3 px-4 py-2.5 text-sm text-gray-600 hover:bg-gray-50">`+
+			`<span class="h-1.5 w-1.5 rounded-full bg-gray-400 flex-shrink-0" aria-hidden="true"></span>`+
+			`%s`+
+			`</li>`+
+			`</div>`,
+		html.EscapeString(title),
 	)
 }
 
