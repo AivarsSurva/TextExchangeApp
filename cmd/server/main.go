@@ -58,6 +58,7 @@ func routes(h *handlers.Handler) *http.ServeMux {
 	// Auth
 	mux.HandleFunc("GET /register", h.RegisterPage)
 	mux.HandleFunc("POST /register", h.Register)
+	mux.HandleFunc("POST /logout", h.Logout)
 
 	// Explore
 	mux.HandleFunc("GET /explore", h.Explore)

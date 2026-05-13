@@ -151,6 +151,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 type exploreData struct {
 	CurrentUsername string
 	Points          int64
+	ActivePage      string
 	Texts           []textCard
 }
 
@@ -245,6 +246,7 @@ func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {
 	h.render(w, "explore", exploreData{
 		CurrentUsername: username,
 		Points:          points,
+		ActivePage:      "explore",
 		Texts:           cards,
 	})
 }
@@ -311,11 +313,24 @@ func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {
 			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
 			`<p class="mt-2 text-xs text-green-600 font-medium">&#10003; Purchase successful</p>`+
 			`</div>`+
-			`<span id="points-balance" hx-swap-oob="true" class="font-semibold text-indigo-600">%d pts</span>`,
+			`<span id="points-balance" hx-swap-oob="true" `+
+			`class="bg-indigo-50 text-indigo-700 font-semibold px-3 py-1 rounded-full text-sm" `+
+			`aria-label="Points balance: %d pts">%d pts</span>`,
 		html.EscapeString(part1),
 		html.EscapeString(part2),
 		newPoints,
+		newPoints,
 	)
+}
+
+// --- Logout --------------------------------------------------------------
+
+// Logout handles POST /logout.
+// Security: POST method prevents logout via prefetch or GET-based CSRF;
+// session.Clear expires the HttpOnly cookie server-side.
+func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
+	session.Clear(w)
+	http.Redirect(w, r, "/register", http.StatusSeeOther)
 }
 
 // --- Domain errors -------------------------------------------------------
