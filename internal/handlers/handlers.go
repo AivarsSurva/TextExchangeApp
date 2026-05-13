@@ -75,11 +75,17 @@ func parseTemplates(fsys fs.FS) (map[string]*template.Template, error) {
 		return nil, fmt.Errorf("parse craft: %w", err)
 	}
 
+	sell, err := template.Must(base.Clone()).ParseFS(fsys, "templates/sell.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse sell: %w", err)
+	}
+
 	return map[string]*template.Template{
 		"explore":  explore,
 		"login":    login,
 		"register": register,
 		"craft":    craft,
+		"sell":     sell,
 	}, nil
 }
 
@@ -637,5 +643,181 @@ func (h *Handler) executePurchase(r *http.Request, buyerID, textID int64) (int64
 // SQLite always produces "UNIQUE constraint failed" in the error message for this case.
 func isUniqueConstraint(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+// --- Sell ----------------------------------------------------------------
+
+// sellCard represents one of the logged-in user's texts on the Sell management page.
+type sellCard struct {
+	ID        int64
+	Title     string
+	Part1     string
+	Price     int64
+	IsOnSale  bool
+	CreatedAt string
+}
+
+// sellData is the view model for the Sell page.
+type sellData struct {
+	CurrentUsername string
+	Points          int64
+	ActivePage      string
+	Texts           []sellCard
+}
+
+// SellPage handles GET /sell.
+// Displays all texts authored by the current user for sale management.
+// Unauthenticated requests are redirected to /register.
+func (h *Handler) SellPage(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Redirect(w, r, "/register", http.StatusSeeOther)
+		return
+	}
+
+	var username string
+	var points int64
+	if err := h.db.QueryRowContext(r.Context(),
+		`SELECT username, points FROM users WHERE id = ?`, userID,
+	).Scan(&username, &points); err != nil {
+		log.Printf("SellPage: fetch user %d: %v", userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	// part2 is excluded — not needed on the sell management page.
+	// idx_texts_author covers the WHERE clause; LIMIT 50 bounds the result set.
+	rows, err := h.db.QueryContext(r.Context(),
+		`SELECT id, title, part1, price, is_on_sale, created_at
+		 FROM texts
+		 WHERE author_id = ?
+		 ORDER BY created_at DESC
+		 LIMIT 50`,
+		userID,
+	)
+	if err != nil {
+		log.Printf("SellPage: query texts: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	var cards []sellCard
+	for rows.Next() {
+		var c sellCard
+		var createdAtUnix int64
+		var isOnSale int
+		if err := rows.Scan(&c.ID, &c.Title, &c.Part1, &c.Price, &isOnSale, &createdAtUnix); err != nil {
+			log.Printf("SellPage: scan: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		c.IsOnSale = isOnSale == 1
+		c.CreatedAt = time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
+		cards = append(cards, c)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("SellPage: rows.Err: %v", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	h.render(w, "sell", sellData{
+		CurrentUsername: username,
+		Points:          points,
+		ActivePage:      "sell",
+		Texts:           cards,
+	})
+}
+
+// SellText handles POST /sell/{id}.
+// Lists a text for sale by setting is_on_sale=1 and the given price.
+// Security: the UPDATE WHERE clause on author_id enforces ownership — no separate SELECT needed.
+// Validation: price is parsed server-side; form input is advisory only.
+func (h *Handler) SellText(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	textID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || textID <= 0 {
+		http.Error(w, "invalid text id", http.StatusBadRequest)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		htmxError(w, "Bad request. Please try again.")
+		return
+	}
+
+	priceStr := strings.TrimSpace(r.FormValue("price"))
+	price, err := strconv.ParseInt(priceStr, 10, 64)
+	if err != nil || price < 0 {
+		htmxError(w, "Price must be a non-negative whole number.")
+		return
+	}
+	if price > 100_000 {
+		htmxError(w, "Price must not exceed 100,000 points.")
+		return
+	}
+
+	// Security: WHERE author_id = userID makes ownership verification atomic with the update.
+	res, err := h.db.ExecContext(r.Context(),
+		`UPDATE texts SET is_on_sale = 1, price = ? WHERE id = ? AND author_id = ?`,
+		price, textID, userID,
+	)
+	if err != nil {
+		log.Printf("SellText: update text %d for user %d: %v", textID, userID, err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// Text not found or user doesn't own it — return 403 so HTMX does not swap.
+		http.Error(w, "not found or forbidden", http.StatusForbidden)
+		return
+	}
+
+	// Fetch the fields needed to render the updated card fragment.
+	var title, part1 string
+	var createdAtUnix int64
+	if err := h.db.QueryRowContext(r.Context(),
+		`SELECT title, part1, created_at FROM texts WHERE id = ?`, textID,
+	).Scan(&title, &part1, &createdAtUnix); err != nil {
+		log.Printf("SellText: fetch text %d after update: %v", textID, err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+
+	createdAt := time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
+
+	// Return the updated card fragment — HTMX swaps outerHTML of the .card element.
+	// html.EscapeString prevents XSS from user-generated title/part1 content.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w,
+		`<article class="card rounded-xl border border-indigo-200 shadow-sm p-5 flex flex-col gap-3 bg-indigo-50" `+
+			`aria-label="Text: %s">`+
+			`<header>`+
+			`<h2 class="font-semibold text-gray-900 text-lg leading-snug">%s</h2>`+
+			`<p class="text-xs text-gray-500 mt-0.5">`+
+			`by <span class="font-medium">You</span>`+
+			`&middot; <time>%s</time>`+
+			`</p>`+
+			`</header>`+
+			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
+			`<div class="mt-2 flex items-center gap-3" aria-label="Sale status">`+
+			`<span class="inline-flex items-center gap-1 rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700" role="status">`+
+			`&#10003; Status: Already on sale`+
+			`</span>`+
+			`<span class="text-xs text-gray-500 font-medium">%d pts</span>`+
+			`</div>`+
+			`</article>`,
+		html.EscapeString(title),
+		html.EscapeString(title),
+		html.EscapeString(createdAt),
+		html.EscapeString(part1),
+		price,
+	)
 }
 

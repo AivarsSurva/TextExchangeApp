@@ -80,6 +80,10 @@ func routes(h *handlers.Handler) *http.ServeMux {
 	// Purchase (HTMX POST from explore page — {id} is the text ID path parameter)
 	mux.HandleFunc("POST /purchase/{id}", h.Purchase)
 
+	// Sell
+	mux.HandleFunc("GET /sell", h.SellPage)
+	mux.HandleFunc("POST /sell/{id}", h.SellText)
+
 	// Static assets (Tailwind CSS, etc.)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir("web/static"))))
 
