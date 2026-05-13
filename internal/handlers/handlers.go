@@ -59,9 +59,52 @@ func parseTemplates(fsys fs.FS) (map[string]*template.Template, error) {
 		return nil, fmt.Errorf("parse explore: %w", err)
 	}
 
+	// Standalone auth pages — parsed independently, not wrapped by layout.
+	login, err := template.ParseFS(fsys, "templates/login.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse login: %w", err)
+	}
+
+	register, err := template.ParseFS(fsys, "templates/register.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse register: %w", err)
+	}
+
 	return map[string]*template.Template{
-		"explore": explore,
+		"explore":  explore,
+		"login":    login,
+		"register": register,
 	}, nil
+}
+
+// renderAuth executes a standalone auth-page template (not wrapped by layout.html).
+// Buffering prevents partial HTML being sent on a late template error.
+func (h *Handler) renderAuth(w http.ResponseWriter, name string) {
+	tmpl, ok := h.tmpl[name]
+	if !ok {
+		log.Printf("renderAuth: template %q not registered", name)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, nil); err != nil {
+		log.Printf("renderAuth %q: %v", name, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	buf.WriteTo(w)
+}
+
+// htmxError writes a small red error fragment that HTMX swaps into the target element.
+// Always returns 200 so HTMX performs the swap (non-2xx responses are not swapped by default).
+// msg must be plain text — it is HTML-escaped before output to prevent XSS.
+func htmxError(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w,
+		`<p class="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-1" role="alert">%s</p>`,
+		html.EscapeString(msg),
+	)
 }
 
 // render executes a named page template into a buffer before writing to w.
@@ -83,19 +126,73 @@ func (h *Handler) render(w http.ResponseWriter, name string, data any) {
 	buf.WriteTo(w)
 }
 
-// RegisterPage serves GET /register â€” the sign-up form.
-// TODO(sprint-2): replace inline HTML with a proper html/template page.
+// LoginPage serves GET / — the main landing / login page.
+// If the user already has a valid session they are sent straight to /explore.
+func (h *Handler) LoginPage(w http.ResponseWriter, r *http.Request) {
+	if _, err := session.UserID(r, h.secret); err == nil {
+		http.Redirect(w, r, "/explore", http.StatusSeeOther)
+		return
+	}
+	h.renderAuth(w, "login")
+}
+
+// Login handles POST /login.
+// Security: password compared with bcrypt; generic error messages prevent username enumeration;
+// session cookie is HttpOnly + SameSite=Lax.
+func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		htmxError(w, "Bad request. Please try again.")
+		return
+	}
+
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password") // do NOT trim; spaces are valid in passwords
+
+	// Reject obviously invalid input early — avoids unnecessary DB round-trip.
+	if !usernameRE.MatchString(username) {
+		htmxError(w, "Invalid username or password.")
+		return
+	}
+
+	var userID int64
+	var hash string
+	err := h.db.QueryRowContext(r.Context(),
+		`SELECT id, password_hash FROM users WHERE username = ?`, username,
+	).Scan(&userID, &hash)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Generic message — do not reveal whether the username exists.
+			htmxError(w, "Invalid username or password.")
+			return
+		}
+		log.Printf("Login: DB query: %v", err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+		htmxError(w, "Invalid username or password.")
+		return
+	}
+
+	session.Set(w, userID, h.secret)
+	// HX-Redirect triggers a full browser navigation — required after auth.
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", "/explore")
+		w.WriteHeader(http.StatusOK)
+	} else {
+		http.Redirect(w, r, "/explore", http.StatusSeeOther)
+	}
+}
+
+// RegisterPage serves GET /register — the sign-up form.
+// If the user already has a valid session they are sent straight to /explore.
 func (h *Handler) RegisterPage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write([]byte(`<!doctype html><html lang="en"><body>
-<form method="POST" action="/register">
-  <label for="username">Username</label>
-  <input id="username" name="username" autocomplete="username" required minlength="3" maxlength="30">
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="72">
-  <button type="submit">Register</button>
-</form>
-</body></html>`))
+	if _, err := session.UserID(r, h.secret); err == nil {
+		http.Redirect(w, r, "/explore", http.StatusSeeOther)
+		return
+	}
+	h.renderAuth(w, "register")
 }
 
 // Register handles POST /register.
@@ -134,15 +231,22 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	).Scan(&userID)
 	if err != nil {
 		if isUniqueConstraint(err) {
-			http.Error(w, "username already taken", http.StatusConflict)
+			htmxError(w, "Username already taken. Please choose another.")
 			return
 		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		log.Printf("Register: insert user: %v", err)
+		htmxError(w, "An error occurred. Please try again.")
 		return
 	}
 
 	session.Set(w, userID, h.secret)
-	http.Redirect(w, r, "/explore", http.StatusSeeOther)
+	// HX-Redirect triggers a full browser navigation — required after auth.
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", "/explore")
+		w.WriteHeader(http.StatusOK)
+	} else {
+		http.Redirect(w, r, "/explore", http.StatusSeeOther)
+	}
 }
 
 // --- Explore --------------------------------------------------------------
@@ -330,7 +434,7 @@ func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {
 // session.Clear expires the HttpOnly cookie server-side.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	session.Clear(w)
-	http.Redirect(w, r, "/register", http.StatusSeeOther)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // --- Domain errors -------------------------------------------------------

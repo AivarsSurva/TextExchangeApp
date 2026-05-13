@@ -55,16 +55,17 @@ func main() {
 func routes(h *handlers.Handler) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	// Root redirect
+	// Root — login landing page
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
-		http.Redirect(w, r, "/explore", http.StatusFound)
+		h.LoginPage(w, r)
 	})
 
 	// Auth
+	mux.HandleFunc("POST /login", h.Login)
 	mux.HandleFunc("GET /register", h.RegisterPage)
 	mux.HandleFunc("POST /register", h.Register)
 	mux.HandleFunc("POST /logout", h.Logout)
