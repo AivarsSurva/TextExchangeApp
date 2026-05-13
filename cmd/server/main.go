@@ -83,6 +83,7 @@ func routes(h *handlers.Handler) *http.ServeMux {
 	// Sell
 	mux.HandleFunc("GET /sell", h.SellPage)
 	mux.HandleFunc("POST /sell/{id}", h.SellText)
+	mux.HandleFunc("POST /unlist/{id}", h.UnlistText)
 
 	// MyText — personal content hub
 	mux.HandleFunc("GET /my-texts", h.MyTextsPage)

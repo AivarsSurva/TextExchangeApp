@@ -799,10 +799,11 @@ func (h *Handler) SellText(w http.ResponseWriter, r *http.Request) {
 	createdAt := time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
 
 	// Return the updated card fragment — HTMX swaps outerHTML of the .card element.
+	// Includes a Remove from Sale button so the user can unlist without a page reload.
 	// html.EscapeString prevents XSS from user-generated title/part1 content.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w,
-		`<article class="card rounded-xl border border-indigo-200 shadow-sm p-5 flex flex-col gap-3 bg-indigo-50" `+
+		`<article id="card-%d" class="card rounded-xl border border-indigo-200 shadow-sm p-5 flex flex-col gap-3 bg-indigo-50" `+
 			`aria-label="Text: %s">`+
 			`<header>`+
 			`<h2 class="font-semibold text-gray-900 text-lg leading-snug">%s</h2>`+
@@ -812,18 +813,126 @@ func (h *Handler) SellText(w http.ResponseWriter, r *http.Request) {
 			`</p>`+
 			`</header>`+
 			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
-			`<div class="mt-2 flex items-center gap-3" aria-label="Sale status">`+
+			`<div class="mt-2 flex items-center gap-3" aria-label="Sale status for %s">`+
 			`<span class="inline-flex items-center gap-1 rounded-full bg-green-100 px-3 py-1 text-xs font-semibold text-green-700" role="status">`+
-			`&#10003; Status: Already on sale`+
+			`&#10003; On sale &middot; %d pts`+
 			`</span>`+
-			`<span class="text-xs text-gray-500 font-medium">%d pts</span>`+
+			`<button type="button" `+
+			`hx-post="/unlist/%d" `+
+			`hx-target="closest .card" `+
+			`hx-swap="outerHTML" `+
+			`hx-disabled-elt="this" `+
+			`class="rounded-lg bg-red-100 px-3 py-1.5 text-xs font-semibold text-red-700 `+
+			`hover:bg-red-200 focus:outline-none focus:ring-2 focus:ring-red-500 `+
+			`focus:ring-offset-2 disabled:opacity-50 transition-colors" `+
+			`aria-label="Remove %s from sale">`+
+			`Remove from Sale`+
+			`</button>`+
 			`</div>`+
 			`</article>`,
+		textID,
 		html.EscapeString(title),
 		html.EscapeString(title),
 		html.EscapeString(createdAt),
 		html.EscapeString(part1),
+		html.EscapeString(title),
 		price,
+		textID,
+		html.EscapeString(title),
+	)
+}
+
+// UnlistText handles POST /unlist/{id}.
+// Sets is_on_sale = 0 on the text and returns the sell-card fragment in its
+// "not listed" state (price input + Sell button) for HTMX outerHTML swap.
+// Security: WHERE author_id = userID enforces ownership atomically with the update.
+func (h *Handler) UnlistText(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	textID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || textID <= 0 {
+		http.Error(w, "invalid text id", http.StatusBadRequest)
+		return
+	}
+
+	// Security: WHERE author_id = userID enforces ownership atomically.
+	res, err := h.db.ExecContext(r.Context(),
+		`UPDATE texts SET is_on_sale = 0 WHERE id = ? AND author_id = ?`,
+		textID, userID,
+	)
+	if err != nil {
+		log.Printf("UnlistText: update text %d for user %d: %v", textID, userID, err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		http.Error(w, "not found or forbidden", http.StatusForbidden)
+		return
+	}
+
+	// Fetch fields needed to render the restored sell-card fragment.
+	var title, part1 string
+	var createdAtUnix int64
+	if err := h.db.QueryRowContext(r.Context(),
+		`SELECT title, part1, created_at FROM texts WHERE id = ?`, textID,
+	).Scan(&title, &part1, &createdAtUnix); err != nil {
+		log.Printf("UnlistText: fetch text %d after update: %v", textID, err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+
+	createdAt := time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
+
+	// Return the sell card in "not on sale" state — price input + Sell button.
+	// html.EscapeString prevents XSS from user-generated content.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprintf(w,
+		`<article id="card-%d" class="card rounded-xl border border-indigo-200 shadow-sm p-5 flex flex-col gap-3 bg-indigo-50" `+
+			`aria-label="Text: %s">`+
+			`<header>`+
+			`<h2 class="font-semibold text-gray-900 text-lg leading-snug">%s</h2>`+
+			`<p class="text-xs text-gray-500 mt-0.5">`+
+			`by <span class="font-medium">You</span>`+
+			`&middot; <time>%s</time>`+
+			`</p>`+
+			`</header>`+
+			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
+			`<form class="mt-2 flex items-center gap-2" aria-label="List %s for sale">`+
+			`<label for="price-%d" class="sr-only">Price in points for %s</label>`+
+			`<input id="price-%d" name="price" type="number" min="0" max="100000" step="1" required `+
+			`placeholder="Price (pts)" `+
+			`class="w-28 rounded-lg border border-gray-300 px-3 py-1.5 text-sm `+
+			`focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500" `+
+			`aria-required="true">`+
+			`<button type="button" `+
+			`hx-post="/sell/%d" `+
+			`hx-target="closest .card" `+
+			`hx-swap="outerHTML" `+
+			`hx-include="closest form" `+
+			`hx-disabled-elt="this" `+
+			`class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white `+
+			`hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-600 `+
+			`focus:ring-offset-2 disabled:opacity-50 transition-colors" `+
+			`aria-label="List %s for sale">`+
+			`Sell`+
+			`</button>`+
+			`</form>`+
+			`</article>`,
+		textID,
+		html.EscapeString(title),
+		html.EscapeString(title),
+		html.EscapeString(createdAt),
+		html.EscapeString(part1),
+		html.EscapeString(title),
+		textID,
+		html.EscapeString(title),
+		textID,
+		textID,
+		html.EscapeString(title),
 	)
 }
 
@@ -831,12 +940,13 @@ func (h *Handler) SellText(w http.ResponseWriter, r *http.Request) {
 
 // myTextAuthoredCard is a text authored by the current user, with Part2 unlocked.
 type myTextAuthoredCard struct {
-	ID        int64
-	Title     string
-	Part1     string
-	Part2     string
-	IsOnSale  bool
-	CreatedAt string
+	ID          int64
+	Title       string
+	Part1       string
+	Part2       string
+	IsOnSale    bool
+	HasBeenSold bool
+	CreatedAt   string
 }
 
 // myTextPurchasedCard is a text bought by the current user, with Part2 unlocked.
@@ -887,11 +997,13 @@ func (h *Handler) MyTextsPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// --- Authored texts (part2 included — user owns these) ---
+	// EXISTS subquery checks purchase history efficiently; avoids a separate round-trip.
 	authoredRows, err := h.db.QueryContext(r.Context(), `
-		SELECT id, title, part1, part2, is_on_sale, created_at
-		FROM texts
-		WHERE author_id = ?
-		ORDER BY created_at DESC
+		SELECT t.id, t.title, t.part1, t.part2, t.is_on_sale, t.created_at,
+		       EXISTS(SELECT 1 FROM purchases WHERE text_id = t.id) AS has_been_sold
+		FROM texts t
+		WHERE t.author_id = ?
+		ORDER BY t.created_at DESC
 		LIMIT 100`, userID)
 	if err != nil {
 		log.Printf("MyTextsPage: query authored: %v", err)
@@ -904,13 +1016,14 @@ func (h *Handler) MyTextsPage(w http.ResponseWriter, r *http.Request) {
 	for authoredRows.Next() {
 		var c myTextAuthoredCard
 		var createdAtUnix int64
-		var isOnSale int
-		if err := authoredRows.Scan(&c.ID, &c.Title, &c.Part1, &c.Part2, &isOnSale, &createdAtUnix); err != nil {
+		var isOnSale, hasSold int
+		if err := authoredRows.Scan(&c.ID, &c.Title, &c.Part1, &c.Part2, &isOnSale, &createdAtUnix, &hasSold); err != nil {
 			log.Printf("MyTextsPage: scan authored: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 		c.IsOnSale = isOnSale == 1
+		c.HasBeenSold = hasSold == 1
 		c.CreatedAt = time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
 		authored = append(authored, c)
 	}
@@ -996,9 +1109,12 @@ func (h *Handler) MyTextsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 // DeleteMyText handles DELETE /my-texts/{id}.
-// Permanently removes an authored text after verifying ownership and that it is not on sale.
+// Permanently removes an authored text after verifying two conditions:
+//  1. The text is NOT currently on sale (is_on_sale = 0).
+//  2. The text has NEVER been purchased by anyone (no row in purchases).
+//
 // Security: ownership is enforced via WHERE author_id = userID; session ID is never taken from
-// the request body.
+// the request body. EXISTS is used instead of COUNT for early-termination efficiency.
 func (h *Handler) DeleteMyText(w http.ResponseWriter, r *http.Request) {
 	userID, err := session.UserID(r, h.secret)
 	if err != nil {
@@ -1012,11 +1128,16 @@ func (h *Handler) DeleteMyText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify ownership and read is_on_sale in a single query — atomic and efficient.
-	var isOnSale int
+	// Verify ownership and check both deletion preconditions in a single query.
+	// EXISTS terminates on the first matching purchase row — efficient on large tables.
+	var isOnSale, hasSold int
 	err = h.db.QueryRowContext(r.Context(),
-		`SELECT is_on_sale FROM texts WHERE id = ? AND author_id = ?`, textID, userID,
-	).Scan(&isOnSale)
+		`SELECT is_on_sale,
+		        EXISTS(SELECT 1 FROM purchases WHERE text_id = ?) AS has_been_sold
+		 FROM texts
+		 WHERE id = ? AND author_id = ?`,
+		textID, textID, userID,
+	).Scan(&isOnSale, &hasSold)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "text not found", http.StatusNotFound)
 		return
@@ -1027,15 +1148,17 @@ func (h *Handler) DeleteMyText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Safety rule: refuse to delete a listed text to prevent dangling references.
+	// Condition 1: refuse to delete a text currently listed for sale.
 	if isOnSale == 1 {
-		http.Error(w,
-			"Cannot delete a text that is currently on sale. Please unlist it first.",
-			http.StatusBadRequest)
+		http.Error(w, "Cannot delete: On Sale", http.StatusForbidden)
+		return
+	}
+	// Condition 2: refuse to delete a text that has ever been purchased.
+	if hasSold == 1 {
+		http.Error(w, "Cannot delete: Already Sold", http.StatusForbidden)
 		return
 	}
 
-	// ON DELETE CASCADE in schema ensures purchase rows are cleaned up automatically.
 	if _, err = h.db.ExecContext(r.Context(),
 		`DELETE FROM texts WHERE id = ? AND author_id = ?`, textID, userID,
 	); err != nil {
