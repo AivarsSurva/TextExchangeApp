@@ -7,10 +7,10 @@ import (
 	_ "embed"
 	"fmt"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
-//go:embed ../../schema.sql
+//go:embed schema.sql
 var schema string
 
 // Open opens (or creates) the SQLite database at the given path,
