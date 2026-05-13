@@ -1,0 +1,29 @@
+# Binaries
+inkpoints
+inkpoints.exe
+/bin/
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
+
+# Go build cache
+/vendor/
+
+# Environment / secrets
+.env
+*.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Test output
+*.test
+*.out
+coverage.html
