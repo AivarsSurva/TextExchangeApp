@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS texts (
     part1      TEXT    NOT NULL,  -- public preview, always visible
     part2      TEXT    NOT NULL,  -- locked content, revealed after purchase
     price      INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0),  -- cost in points
+    is_on_sale INTEGER NOT NULL DEFAULT 0 CHECK (is_on_sale IN (0,1)),  -- 1 = listed on Explore
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 

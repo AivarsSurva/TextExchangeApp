@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -31,6 +32,11 @@ func Open(path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("db.Open schema: %w", err)
 	}
 
+	if err := runMigrations(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("db.Open migrations: %w", err)
+	}
+
 	return db, nil
 }
 
@@ -39,6 +45,22 @@ func Open(path string) (*sql.DB, error) {
 func applySchema(db *sql.DB) error {
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("applySchema: %w", err)
+	}
+	return nil
+}
+
+// runMigrations applies additive schema changes for databases that predate
+// the current schema.sql. Each statement is idempotent: SQLite returns
+// "duplicate column name" when a column already exists, which is treated as
+// a no-op rather than an error.
+func runMigrations(db *sql.DB) error {
+	migrations := []string{
+		`ALTER TABLE texts ADD COLUMN is_on_sale INTEGER NOT NULL DEFAULT 0`,
+	}
+	for _, m := range migrations {
+		if _, err := db.Exec(m); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("migration %q: %w", m, err)
+		}
 	}
 	return nil
 }

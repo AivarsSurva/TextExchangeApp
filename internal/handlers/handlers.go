@@ -266,15 +266,15 @@ type exploreData struct {
 }
 
 // textCard represents a single text entry in the explore grid.
+// Part2 is intentionally omitted: it must never be sent to the Explore template
+// to prevent scraping via HTML source. It is only accessible in MyText after purchase.
 type textCard struct {
 	ID          int64
 	Title       string
 	Part1       string
-	Part2       string // empty string when viewer has no access; part2 never leaves DB otherwise
 	AuthorName  string
 	Price       int64
 	CreatedAt   string
-	IsOwn       bool
 	IsPurchased bool
 }
 
@@ -299,24 +299,22 @@ func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch all texts with their purchase status for this viewer.
-	// Security: part2 is only SELECTed from the DB when the viewer is the author
-	// or has a purchase row â€” the sensitive content never travels to the server
-	// process for unauthorised viewers.
+
+	// Security: part2 is never included in this query — it only travels to the client
+	// after a successful purchase via the /purchase/{id} endpoint.
 	rows, err := h.db.QueryContext(r.Context(), `
 		SELECT
 			t.id,
 			t.title,
 			t.part1,
-			CASE WHEN t.author_id = ? OR p.id IS NOT NULL THEN t.part2 ELSE '' END,
 			t.price,
-			t.author_id,
 			u.username,
 			t.created_at,
 			CASE WHEN p.id IS NOT NULL THEN 1 ELSE 0 END
 		FROM texts t
 		JOIN  users u    ON t.author_id = u.id
 		LEFT JOIN purchases p ON p.text_id = t.id AND p.buyer_id = ?
+		WHERE t.author_id != ? AND t.is_on_sale = 1
 		ORDER BY t.created_at DESC
 		LIMIT 50`,
 		userID, userID,
@@ -331,18 +329,17 @@ func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {
 	var cards []textCard
 	for rows.Next() {
 		var c textCard
-		var authorID, createdAtUnix int64
+		var createdAtUnix int64
 		var purchased int
 		if err := rows.Scan(
-			&c.ID, &c.Title, &c.Part1, &c.Part2,
-			&c.Price, &authorID, &c.AuthorName,
+			&c.ID, &c.Title, &c.Part1,
+			&c.Price, &c.AuthorName,
 			&createdAtUnix, &purchased,
 		); err != nil {
 			log.Printf("Explore: scan: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		c.IsOwn = authorID == userID
 		c.IsPurchased = purchased == 1
 		c.CreatedAt = time.Unix(createdAtUnix, 0).Format("Jan 2, 2006")
 		cards = append(cards, c)
@@ -480,14 +477,9 @@ func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-
-	textID, err := strconv.ParseInt(r.FormValue("text_id"), 10, 64)
+	textID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || textID <= 0 {
-		http.Error(w, "invalid text_id", http.StatusBadRequest)
+		http.Error(w, "invalid text id", http.StatusBadRequest)
 		return
 	}
 
@@ -503,36 +495,45 @@ func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errInsufficientPoints):
 			http.Error(w, "insufficient points", http.StatusPaymentRequired)
 		default:
+			log.Printf("Purchase: executePurchase: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 		}
 		return
 	}
 
-	// Fetch the now-unlocked content to return as the HTMX swap fragment.
-	var part1, part2 string
+	// Fetch the now-unlocked content to return as the HTMX outerHTML card replacement.
+	// Security: part2 is only sent after a confirmed, committed purchase.
+	var title, part1, part2 string
 	if err := h.db.QueryRowContext(r.Context(),
-		`SELECT part1, part2 FROM texts WHERE id = ?`, textID,
-	).Scan(&part1, &part2); err != nil {
+		`SELECT title, part1, part2 FROM texts WHERE id = ?`, textID,
+	).Scan(&title, &part1, &part2); err != nil {
 		log.Printf("Purchase: fetch content for text %d: %v", textID, err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	// HTMX swaps this fragment into #card-content-{ID} (innerHTML).
+	// HTMX replaces the entire .card article element (outerHTML swap from hx-target="closest .card").
 	// The out-of-band <span> updates the points balance in the header without
 	// a full page reload (hx-swap-oob="true" matches on id="points-balance").
 	// html.EscapeString prevents XSS from user-generated content.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w,
-		`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
-			`<div class="mt-3 pt-3 border-t border-gray-200">`+
-			`<p class="text-xs font-semibold uppercase tracking-wide text-indigo-400 mb-1">Part 2</p>`+
+		`<article class="card rounded-xl border border-green-200 shadow-sm p-5 flex flex-col gap-3 bg-green-50" aria-label="Text: %s">`+
+			`<header>`+
+			`<h2 class="font-semibold text-gray-900 text-lg leading-snug">%s</h2>`+
+			`<p class="mt-1 text-xs text-green-600 font-semibold">&#10003; Purchased!</p>`+
+			`</header>`+
 			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
-			`<p class="mt-2 text-xs text-green-600 font-medium">&#10003; Purchase successful</p>`+
+			`<div class="mt-3 pt-3 border-t border-green-200">`+
+			`<p class="text-xs font-semibold uppercase tracking-wide text-green-600 mb-1">Part 2 &#8212; Unlocked</p>`+
+			`<p class="text-sm text-gray-700 leading-relaxed">%s</p>`+
 			`</div>`+
+			`</article>`+
 			`<span id="points-balance" hx-swap-oob="true" `+
 			`class="bg-indigo-50 text-indigo-700 font-semibold px-3 py-1 rounded-full text-sm" `+
 			`aria-label="Points balance: %d pts">%d pts</span>`,
+		html.EscapeString(title),
+		html.EscapeString(title),
 		html.EscapeString(part1),
 		html.EscapeString(part2),
 		newPoints,
