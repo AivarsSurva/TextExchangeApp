@@ -73,6 +73,10 @@ func routes(h *handlers.Handler) *http.ServeMux {
 	// Explore
 	mux.HandleFunc("GET /explore", h.Explore)
 
+	// Craft
+	mux.HandleFunc("GET /craft", h.CraftPage)
+	mux.HandleFunc("POST /craft", h.Craft)
+
 	// Purchase (HTMX POST from explore page)
 	mux.HandleFunc("POST /purchase", h.Purchase)
 

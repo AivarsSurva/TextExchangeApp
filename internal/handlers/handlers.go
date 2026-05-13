@@ -70,10 +70,16 @@ func parseTemplates(fsys fs.FS) (map[string]*template.Template, error) {
 		return nil, fmt.Errorf("parse register: %w", err)
 	}
 
+	craft, err := template.Must(base.Clone()).ParseFS(fsys, "templates/craft.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse craft: %w", err)
+	}
+
 	return map[string]*template.Template{
 		"explore":  explore,
 		"login":    login,
 		"register": register,
+		"craft":    craft,
 	}, nil
 }
 
@@ -353,6 +359,113 @@ func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {
 		ActivePage:      "explore",
 		Texts:           cards,
 	})
+}
+
+// --- Craft ---------------------------------------------------------------
+
+// craftData is the view model for the Craft page.
+type craftData struct {
+	CurrentUsername string
+	Points          int64
+	ActivePage      string
+}
+
+// CraftPage handles GET /craft — renders the text-creation form.
+// Unauthenticated requests are redirected to /register.
+func (h *Handler) CraftPage(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Redirect(w, r, "/register", http.StatusSeeOther)
+		return
+	}
+
+	var username string
+	var points int64
+	if err := h.db.QueryRowContext(r.Context(),
+		`SELECT username, points FROM users WHERE id = ?`, userID,
+	).Scan(&username, &points); err != nil {
+		log.Printf("CraftPage: fetch user %d: %v", userID, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	h.render(w, "craft", craftData{
+		CurrentUsername: username,
+		Points:          points,
+		ActivePage:      "craft",
+	})
+}
+
+// Craft handles POST /craft — inserts a new text row linked to the session user.
+// Security: author identity is taken from the signed session cookie, never from the form.
+// All DB writes use parameterised queries; user-supplied content is HTML-escaped before
+// being written into the HTMX response fragment.
+func (h *Handler) Craft(w http.ResponseWriter, r *http.Request) {
+	userID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		htmxError(w, "Bad request. Please try again.")
+		return
+	}
+
+	title := strings.TrimSpace(r.FormValue("title"))
+	part1 := strings.TrimSpace(r.FormValue("part1"))
+	part2 := strings.TrimSpace(r.FormValue("part2"))
+
+	// Validate at the server boundary — client maxlength is advisory only.
+	switch {
+	case utf8.RuneCountInString(title) == 0:
+		htmxError(w, "Title is required.")
+		return
+	case utf8.RuneCountInString(title) > 200:
+		htmxError(w, "Title must be 200 characters or fewer.")
+		return
+	case utf8.RuneCountInString(part1) == 0:
+		htmxError(w, "Part 1 (public preview) is required.")
+		return
+	case utf8.RuneCountInString(part1) > 5000:
+		htmxError(w, "Part 1 must be 5,000 characters or fewer.")
+		return
+	case utf8.RuneCountInString(part2) == 0:
+		htmxError(w, "Part 2 (locked content) is required.")
+		return
+	case utf8.RuneCountInString(part2) > 5000:
+		htmxError(w, "Part 2 must be 5,000 characters or fewer.")
+		return
+	}
+
+	// price defaults to 0; the Sell page lets the owner set a price later.
+	_, err = h.db.ExecContext(r.Context(),
+		`INSERT INTO texts (author_id, title, part1, part2, price) VALUES (?, ?, ?, ?, 0)`,
+		userID, title, part1, part2,
+	)
+	if err != nil {
+		log.Printf("Craft: insert text for user %d: %v", userID, err)
+		htmxError(w, "An error occurred. Please try again.")
+		return
+	}
+
+	// Return a success fragment — HTMX swaps this into #craft-result.
+	// html.EscapeString is not needed here because we use no user content in
+	// the snippet; the static strings are safe as-is.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w,
+		`<div class="mb-6 rounded-xl border border-green-200 bg-green-50 px-5 py-4 flex items-start gap-3" role="alert">`+
+			`<svg class="mt-0.5 h-5 w-5 flex-shrink-0 text-green-500" aria-hidden="true" viewBox="0 0 20 20" fill="currentColor">`+
+			`<path fill-rule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5z" clip-rule="evenodd"/>`+
+			`</svg>`+
+			`<div>`+
+			`<p class="text-sm font-semibold text-green-800">Text published successfully!</p>`+
+			`<p class="mt-1 text-sm text-green-700">`+
+			`<a href="/my-texts" class="font-medium underline hover:text-green-900 focus:outline-none focus:ring-2 focus:ring-green-600 rounded">View in MyText</a>`+
+			`</p>`+
+			`</div>`+
+			`</div>`,
+	)
 }
 
 // --- Purchase -------------------------------------------------------------
