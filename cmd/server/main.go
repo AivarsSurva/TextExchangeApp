@@ -26,7 +26,14 @@ func main() {
 	}
 	defer database.Close()
 
-	mux := routes(database)
+	// INKPOINTS_SECRET must be set in production to a random 32+ byte value.
+	// Never hard-code this; load from env or a secrets manager.
+	secret := []byte(os.Getenv("INKPOINTS_SECRET"))
+	if len(secret) < 32 {
+		log.Fatal("INKPOINTS_SECRET must be at least 32 bytes")
+	}
+
+	mux := routes(database, secret)
 
 	addr := os.Getenv("INKPOINTS_ADDR")
 	if addr == "" {
@@ -40,8 +47,8 @@ func main() {
 }
 
 // routes wires all HTTP handlers to a new ServeMux and returns it.
-func routes(db *sql.DB) *http.ServeMux {
-	h := handlers.New(db)
+func routes(db *sql.DB, secret []byte) *http.ServeMux {
+	h := handlers.New(db, secret)
 	mux := http.NewServeMux()
 
 	// Auth

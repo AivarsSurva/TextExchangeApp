@@ -4,29 +4,230 @@ package handlers
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	sqlite3 "github.com/mattn/go-sqlite3"
+	"golang.org/x/crypto/bcrypt"
+
+	"inkpoints/internal/session"
 )
+
+// usernameRE restricts usernames to alphanumeric and underscore, 3–30 chars.
+// Validated server-side; prepared statements already prevent SQL injection,
+// but this limits the attack surface further.
+var usernameRE = regexp.MustCompile(`^[a-zA-Z0-9_]{3,30}$`)
 
 // Handler holds shared dependencies for all HTTP handlers.
 type Handler struct {
-	db *sql.DB
+	db     *sql.DB
+	secret []byte // HMAC-SHA256 key for signing session cookies
 }
 
-// New constructs a Handler with the provided database connection.
-func New(db *sql.DB) *Handler {
-	return &Handler{db: db}
+// New constructs a Handler with the provided database connection and session secret.
+func New(db *sql.DB, secret []byte) *Handler {
+	return &Handler{db: db, secret: secret}
 }
 
-// RegisterPage serves the GET /register page (sign-up form).
-func (h *Handler) RegisterPage(w http.ResponseWriter, r *http.Request) {}
+// RegisterPage serves GET /register — the sign-up form.
+// TODO: replace inline HTML with html/template rendering to centralise XSS escaping.
+func (h *Handler) RegisterPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Write([]byte(`<!doctype html><html lang="en"><body>
+<form method="POST" action="/register">
+  <label for="username">Username</label>
+  <input id="username" name="username" autocomplete="username" required minlength="3" maxlength="30">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="new-password" required minlength="8" maxlength="72">
+  <button type="submit">Register</button>
+</form>
+</body></html>`))
+}
 
-// Register handles POST /register (create a new user account).
-// Security: input is validated server-side; password is bcrypt-hashed before storage.
-func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {}
+// Register handles POST /register.
+// Security: password is bcrypt-hashed at cost 12 before storage;
+// username is validated with a strict allowlist regex;
+// all DB writes use parameterised queries.
+func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
 
-// Explore handles GET /explore (paginated list of available texts).
-func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {}
+	username := strings.TrimSpace(r.FormValue("username"))
+	password := r.FormValue("password") // do NOT trim; spaces are valid in passwords
 
-// Purchase handles POST /purchase (deduct points and unlock a text).
-// Security: buyer identity is taken from the session, never from the request body.
-func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {}
+	// --- Server-side input validation ---
+	if !usernameRE.MatchString(username) {
+		http.Error(w, "username must be 3–30 alphanumeric characters or underscores", http.StatusUnprocessableEntity)
+		return
+	}
+	pwLen := utf8.RuneCountInString(password)
+	if pwLen < 8 || pwLen > 72 { // 72 is bcrypt's effective byte limit
+		http.Error(w, "password must be 8–72 characters", http.StatusUnprocessableEntity)
+		return
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	var userID int64
+	err = h.db.QueryRowContext(r.Context(),
+		`INSERT INTO users (username, password_hash) VALUES (?, ?) RETURNING id`,
+		username, string(hash),
+	).Scan(&userID)
+	if err != nil {
+		if isUniqueConstraint(err) {
+			http.Error(w, "username already taken", http.StatusConflict)
+			return
+		}
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	session.Set(w, userID, h.secret)
+	http.Redirect(w, r, "/explore", http.StatusSeeOther)
+}
+
+// Explore handles GET /explore — paginated list of available texts.
+func (h *Handler) Explore(w http.ResponseWriter, r *http.Request) {
+	// TODO: render paginated text list
+	http.Error(w, "not implemented", http.StatusNotImplemented)
+}
+
+// Purchase handles POST /purchase.
+// Atomically deducts points from the buyer, credits the seller, and records the purchase.
+// Security: buyer identity is read from the signed session cookie — never from the request body.
+func (h *Handler) Purchase(w http.ResponseWriter, r *http.Request) {
+	buyerID, err := session.UserID(r, h.secret)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	textID, err := strconv.ParseInt(r.FormValue("text_id"), 10, 64)
+	if err != nil || textID <= 0 {
+		http.Error(w, "invalid text_id", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.executePurchase(r, buyerID, textID); err != nil {
+		switch {
+		case errors.Is(err, errNotFound):
+			http.Error(w, "text not found", http.StatusNotFound)
+		case errors.Is(err, errSelfPurchase):
+			http.Error(w, "cannot buy your own text", http.StatusUnprocessableEntity)
+		case errors.Is(err, errAlreadyPurchased):
+			http.Error(w, "already purchased", http.StatusConflict)
+		case errors.Is(err, errInsufficientPoints):
+			http.Error(w, "insufficient points", http.StatusPaymentRequired)
+		default:
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	// HTMX replaces the target element with this fragment on success.
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`<span class="text-green-600">Purchase successful! Enjoy your text.</span>`))
+}
+
+// --- Domain errors -------------------------------------------------------
+
+var (
+	errNotFound           = errors.New("text not found")
+	errSelfPurchase       = errors.New("cannot purchase own text")
+	errAlreadyPurchased   = errors.New("already purchased")
+	errInsufficientPoints = errors.New("insufficient points")
+)
+
+// executePurchase runs the full point-transfer inside a single transaction.
+// Steps:
+//  1. Load the text (price + author).
+//  2. Guard against self-purchase.
+//  3. Read buyer balance.
+//  4. INSERT purchase row — UNIQUE constraint catches duplicates atomically.
+//  5. Deduct points from buyer; credit seller.
+//  6. Commit.
+func (h *Handler) executePurchase(r *http.Request, buyerID, textID int64) error {
+	tx, err := h.db.BeginTx(r.Context(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // safe no-op after Commit
+
+	// 1. Fetch text metadata.
+	var price, authorID int64
+	err = tx.QueryRowContext(r.Context(),
+		`SELECT price, author_id FROM texts WHERE id = ?`, textID,
+	).Scan(&price, &authorID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	// 2. Prevent self-purchase.
+	if buyerID == authorID {
+		return errSelfPurchase
+	}
+
+	// 3. Check buyer balance (read inside the transaction for consistency).
+	var buyerPoints int64
+	if err = tx.QueryRowContext(r.Context(),
+		`SELECT points FROM users WHERE id = ?`, buyerID,
+	).Scan(&buyerPoints); err != nil {
+		return err
+	}
+	if buyerPoints < price {
+		return errInsufficientPoints
+	}
+
+	// 4. Record the purchase; UNIQUE(buyer_id, text_id) prevents double-buy atomically.
+	_, err = tx.ExecContext(r.Context(),
+		`INSERT INTO purchases (buyer_id, text_id, points_paid) VALUES (?, ?, ?)`,
+		buyerID, textID, price,
+	)
+	if err != nil {
+		if isUniqueConstraint(err) {
+			return errAlreadyPurchased
+		}
+		return err
+	}
+
+	// 5. Transfer points — both UPDATEs succeed or neither does.
+	if _, err = tx.ExecContext(r.Context(),
+		`UPDATE users SET points = points - ? WHERE id = ?`, price, buyerID,
+	); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(r.Context(),
+		`UPDATE users SET points = points + ? WHERE id = ?`, price, authorID,
+	); err != nil {
+		return err
+	}
+
+	// 6. Commit — all five operations succeed or none do.
+	return tx.Commit()
+}
+
+// isUniqueConstraint returns true when err is a SQLite UNIQUE constraint violation.
+// Uses go-sqlite3's typed error rather than fragile string matching.
+func isUniqueConstraint(err error) bool {
+	var sqErr sqlite3.Error
+	return errors.As(err, &sqErr) && sqErr.ExtendedCode == sqlite3.ErrConstraintUnique
+}
