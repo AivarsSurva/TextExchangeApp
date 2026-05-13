@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS texts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     author_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     title      TEXT    NOT NULL,
-    body       TEXT    NOT NULL,
+    part1      TEXT    NOT NULL,  -- public preview, always visible
+    part2      TEXT    NOT NULL,  -- locked content, revealed after purchase
     price      INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0),  -- cost in points
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{block "title" .}}InkPoints{{end}}</title>
+  <!-- Tailwind CSS Play CDN — replace with standalone CLI output for production -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- HTMX 2.x — add SRI integrity hash when pinning to a specific release -->
+  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js" crossorigin="anonymous"></script>
+</head>
+<body class="bg-gray-100 min-h-screen">
+
+  <header class="bg-white shadow-sm" role="banner">
+    <div class="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+      <a href="/explore"
+         class="text-xl font-bold text-indigo-600 hover:text-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded"
+         aria-label="InkPoints home">InkPoints</a>
+      <nav aria-label="User info">
+        {{if .CurrentUsername}}
+          <span class="text-sm text-gray-600">
+            <span class="font-medium text-gray-800">{{.CurrentUsername}}</span>
+            &nbsp;&middot;&nbsp;
+            <span id="points-balance" class="font-semibold text-indigo-600" aria-label="Points balance">{{.Points}} pts</span>
+          </span>
+        {{end}}
+      </nav>
+    </div>
+  </header>
+
+  <main class="max-w-5xl mx-auto px-4 py-8" id="main-content">
+    {{block "content" .}}{{end}}
+  </main>
+
+</body>
+</html>

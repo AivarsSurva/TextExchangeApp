@@ -4,13 +4,13 @@
 package main
 
 import (
-	"database/sql"
 	"log"
 	"net/http"
 	"os"
 
 	inkdb "inkpoints/internal/db"
 	"inkpoints/internal/handlers"
+	inkweb "inkpoints/web"
 )
 
 func main() {
@@ -33,7 +33,12 @@ func main() {
 		log.Fatal("INKPOINTS_SECRET must be at least 32 bytes")
 	}
 
-	mux := routes(database, secret)
+	h, err := handlers.New(database, secret, inkweb.TemplatesFS)
+	if err != nil {
+		log.Fatalf("failed to initialise handlers: %v", err)
+	}
+
+	mux := routes(h)
 
 	addr := os.Getenv("INKPOINTS_ADDR")
 	if addr == "" {
@@ -47,8 +52,7 @@ func main() {
 }
 
 // routes wires all HTTP handlers to a new ServeMux and returns it.
-func routes(db *sql.DB, secret []byte) *http.ServeMux {
-	h := handlers.New(db, secret)
+func routes(h *handlers.Handler) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Auth
