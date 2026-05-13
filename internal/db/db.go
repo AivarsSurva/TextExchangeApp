@@ -18,7 +18,7 @@ var schema string
 // The caller is responsible for calling Close() when done.
 func Open(path string) (*sql.DB, error) {
 	// Use a single connection for SQLite to avoid locking issues on writes.
-	db, err := sql.Open("sqlite3", path+"?_foreign_keys=on&_journal_mode=WAL")
+	db, err := sql.Open("sqlite", path+"?_foreign_keys=on&_journal_mode=WAL")
 	if err != nil {
 		return nil, fmt.Errorf("db.Open: %w", err)
 	}
